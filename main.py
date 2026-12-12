@@ -4,7 +4,7 @@
 Reads the batch from /input/<id>.in and writes answers to /output/<id>.out
 (locally: `python3 main.py in out`, or stdin -> stdout when /input is absent).
 
-Method, per graph (n <= 32, adjacency as bit masks):
+Method, per graph (n <= 32, adjacency as bit masks plus neighbour lists):
   * split into connected components (answer = max) and complement
     components / join parts (answer = sum), recursively;
   * upper bound from DSATUR greedy, plus degree-order greedy and RLF
@@ -26,99 +26,109 @@ sys.setrecursionlimit(10000)
 
 # ---------------------------------------------------------------- bounds
 
-def dsatur_greedy(adj, verts):
-    """Colours used by DSATUR greedy on the induced subgraph."""
-    sat = {v: 0 for v in verts}
-    deg = {v: (adj[v] & _mask(verts)).bit_count() for v in verts}
-    left = set(verts)
+def dsatur_greedy(adj, nbrs, verts, vm):
+    sat = [0] * len(adj)
+    sat_cnt = [0] * len(adj)
+    deg = [0] * len(adj)
+    for v in verts:
+        deg[v] = (adj[v] & vm).bit_count()
+    left = list(verts)
     used = 0
     while left:
-        v = max(left, key=lambda x: (sat[x].bit_count(), deg[x]))
-        c = 0
+        bi, bsc, bdeg = 0, -1, -1
+        for i, x in enumerate(left):
+            sc = sat_cnt[x]
+            if sc > bsc or (sc == bsc and deg[x] > bdeg):
+                bi, bsc, bdeg = i, sc, deg[x]
+        v = left[bi]
+        left[bi] = left[-1]
+        left.pop()
         s = sat[v]
+        c = 0
         while (s >> c) & 1:
             c += 1
-        if c + 1 > used:
+        if c >= used:
             used = c + 1
         bit = 1 << c
-        nb = adj[v]
-        for u in left:
-            if (nb >> u) & 1:
+        for u in nbrs[v]:
+            if (vm >> u) & 1 and not sat[u] & bit:
                 sat[u] |= bit
-        left.discard(v)
+                sat_cnt[u] += 1
     return used
 
 
-def _mask(verts):
-    m = 0
-    for v in verts:
-        m |= 1 << v
-    return m
-
-
-def degree_greedy(adj, verts):
-    """Colours used by largest-degree-first greedy."""
-    vm = _mask(verts)
+def degree_greedy(adj, nbrs, verts, vm):
     order = sorted(verts, key=lambda v: -(adj[v] & vm).bit_count())
-    colour = {}
+    colour = [-1] * len(adj)
     used = 0
     for v in order:
         seen = 0
-        nb = adj[v]
-        for u, c in colour.items():
-            if (nb >> u) & 1:
-                seen |= 1 << c
+        for u in nbrs[v]:
+            if (vm >> u) & 1:
+                c = colour[u]
+                if c >= 0:
+                    seen |= 1 << c
         c = 0
         while (seen >> c) & 1:
             c += 1
         colour[v] = c
-        if c + 1 > used:
+        if c >= used:
             used = c + 1
     return used
 
 
-def rlf(adj, verts):
-    """Colours used by Recursive Largest First."""
-    remaining = set(verts)
+def rlf(adj, verts, vm):
+    """Recursive Largest First, mask based."""
+    remaining = vm
     colours = 0
     while remaining:
         colours += 1
-        # seed the class with the highest-degree remaining vertex
-        v = max(remaining, key=lambda x: (adj[x] & _mask(remaining)).bit_count())
-        cls = {v}
-        cand = {u for u in remaining if u != v and not (adj[v] >> u) & 1}
-        forb = {u for u in remaining if (adj[v] >> u) & 1}
+        seed, bdeg = -1, -1
+        m = remaining
+        while m:
+            b = m & -m
+            m ^= b
+            v = b.bit_length() - 1
+            d = (adj[v] & remaining).bit_count()
+            if d > bdeg:
+                seed, bdeg = v, d
+        cls = 1 << seed
+        cand = remaining & ~adj[seed] & ~cls
+        forb = remaining & adj[seed]
         while cand:
-            # candidate adjacent to the most forbidden vertices
-            u = max(cand, key=lambda x: sum(1 for w in forb if (adj[x] >> w) & 1))
-            cls.add(u)
-            cand.discard(u)
-            new_forb = {w for w in cand if (adj[u] >> w) & 1}
-            cand -= new_forb
-            forb |= new_forb
-        remaining -= cls
+            u, bf, bc = -1, -1, -1
+            m = cand
+            while m:
+                b = m & -m
+                m ^= b
+                x = b.bit_length() - 1
+                f = (adj[x] & forb).bit_count()
+                if f > bf or (f == bf and (adj[x] & cand).bit_count() > bc):
+                    u, bf = x, f
+                    bc = (adj[x] & cand).bit_count()
+            cls |= 1 << u
+            cand &= ~adj[u] & ~(1 << u)
+            forb |= adj[u] & remaining
+        remaining &= ~cls
     return colours
 
 
-def greedy_clique(adj, verts):
-    """Largest clique found by greedy expansion from high-degree starts."""
-    vm = _mask(verts)
+def greedy_clique(adj, verts, vm):
     starts = sorted(verts, key=lambda v: -(adj[v] & vm).bit_count())[:6]
     best = []
     for s in starts:
         clique = [s]
         cand = adj[s] & vm
         while cand:
-            # candidate with most neighbours inside the candidate set
             v, vdeg = -1, -1
-            c = cand
-            while c:
-                b = c & -c
+            m = cand
+            while m:
+                b = m & -m
+                m ^= b
                 x = b.bit_length() - 1
                 d = (adj[x] & cand).bit_count()
                 if d > vdeg:
                     v, vdeg = x, d
-                c ^= b
             clique.append(v)
             cand &= adj[v]
         if len(clique) > len(best):
@@ -126,19 +136,14 @@ def greedy_clique(adj, verts):
     return best
 
 
-def max_clique_size(adj, verts, lb):
-    """Exact maximum clique size (Tomita MCQ with greedy colour bound).
+def max_clique_size(adj, vm, lb):
+    """Exact maximum clique size (Tomita MCQ, greedy colour bound)."""
+    best = lb
 
-    Only needs to beat `lb`; returns the best size found (>= lb).
-    """
-    vm = _mask(verts)
-    best = [lb]
-
-    def colour_sort(cand):
-        """Greedy colouring of cand; returns (order, colour bounds)."""
+    def expand(cand, depth):
+        nonlocal best
         order, bounds = [], []
-        rest = cand
-        colour = 0
+        rest, colour = cand, 0
         while rest:
             colour += 1
             avail = rest
@@ -148,108 +153,103 @@ def max_clique_size(adj, verts, lb):
                 order.append(v)
                 bounds.append(colour)
                 rest ^= b
-                avail &= ~adj[v]
-                avail ^= avail & b
-        return order, bounds
-
-    def expand(cand, depth):
-        order, bounds = colour_sort(cand)
+                avail &= ~adj[v] & ~b
         for i in range(len(order) - 1, -1, -1):
-            if depth + bounds[i] <= best[0]:
+            if depth + bounds[i] <= best:
                 return
             v = order[i]
             new_cand = cand & adj[v]
             if new_cand:
                 expand(new_cand, depth + 1)
-            elif depth + 1 > best[0]:
-                best[0] = depth + 1
+            elif depth + 1 > best:
+                best = depth + 1
             cand ^= 1 << v
 
     expand(vm, 0)
-    return best[0]
+    return best
 
 
 # ------------------------------------------------------------- k-colouring
 
-def k_colourable(adj, verts, k, clique):
-    """True iff the induced subgraph on verts is k-colourable."""
-    # Peel vertices of degree < k: they can always be coloured last.
-    alive = set(verts)
-    changed = True
-    while changed:
-        changed = False
-        vm = _mask(alive)
-        for v in list(alive):
-            if (adj[v] & vm).bit_count() < k:
-                alive.discard(v)
-                changed = True
+def k_colourable(adj, nbrs, verts, vm, k, clique):
+    """True iff the induced subgraph on verts (mask vm) is k-colourable."""
+    deg = [0] * len(adj)
+    for v in verts:
+        deg[v] = (adj[v] & vm).bit_count()
+    alive = vm
+    queue = [v for v in verts if deg[v] < k]
+    qi = 0
+    while qi < len(queue):
+        v = queue[qi]
+        qi += 1
+        if not (alive >> v) & 1:
+            continue
+        alive ^= 1 << v
+        for u in nbrs[v]:
+            if (alive >> u) & 1:
+                deg[u] -= 1
+                if deg[u] == k - 1:
+                    queue.append(u)
     if not alive:
         return True
-    # Each remaining component must be k-colourable on its own.
-    comps = components(adj, sorted(alive))
+    core = []
+    m = alive
+    while m:
+        b = m & -m
+        m ^= b
+        core.append(b.bit_length() - 1)
+    comps = components(adj, alive)
     if len(comps) > 1:
-        return all(k_colourable(adj, comp, k, []) for comp in comps)
-    verts = sorted(alive)
-    vm = _mask(verts)
+        return all(k_colourable(adj, nbrs, c, _mask(c), k, ()) for c in comps)
+    verts, vm = core, alive
 
-    colour = {v: -1 for v in verts}
-    sat = {v: 0 for v in verts}          # mask of colours used by neighbours
-    sat_cnt = {v: 0 for v in verts}
-    deg = {v: (adj[v] & vm).bit_count() for v in verts}
+    colour = [-1] * len(adj)
+    sat = [0] * len(adj)
+    sat_cnt = [0] * len(adj)
+    for v in verts:
+        deg[v] = (adj[v] & vm).bit_count()
     used_mask = 0
-    pre = [v for v in clique if v in alive]
+    pre = [v for v in clique if (vm >> v) & 1]
     for c, v in enumerate(pre):
         colour[v] = c
         used_mask |= 1 << c
     for v in pre:
         bit = 1 << colour[v]
-        nb = adj[v] & vm
-        while nb:
-            b = nb & -nb
-            u = b.bit_length() - 1
-            if colour[u] < 0 and not sat[u] & bit:
+        for u in nbrs[v]:
+            if (vm >> u) & 1 and colour[u] < 0 and not sat[u] & bit:
                 sat[u] |= bit
                 sat_cnt[u] += 1
                 if sat_cnt[u] >= k:
                     return False
-            nb ^= b
-    left = len(verts) - len(pre)
     full = (1 << k) - 1
 
     def search(left, used_mask):
         if left == 0:
             return True
-        # most saturated uncoloured vertex, degree breaks ties
-        v, key = -1, (-1, -1)
+        v, bsc, bdeg = -1, -1, -1
         for x in verts:
             if colour[x] < 0:
-                kk = (sat_cnt[x], deg[x])
-                if kk > key:
-                    v, key = x, kk
+                sc = sat_cnt[x]
+                if sc > bsc or (sc == bsc and deg[x] > bdeg):
+                    v, bsc, bdeg = x, sc, deg[x]
         avail = full & ~sat[v]
-        # symmetry: of the colours used nowhere yet, try only the lowest
         fresh = avail & ~used_mask
-        if fresh:
+        if fresh:  # symmetry: only the lowest never-used colour
             avail &= ~fresh | (fresh & -fresh)
-        nb = adj[v] & vm
         while avail:
             b = avail & -avail
             avail ^= b
             colour[v] = b.bit_length() - 1
             touched = []
             ok = True
-            m = nb
-            while m:
-                bb = m & -m
-                u = bb.bit_length() - 1
-                if colour[u] < 0 and not sat[u] & b:
+            for u in nbrs[v]:
+                if (vm >> u) & 1 and colour[u] < 0 and not sat[u] & b:
                     sat[u] |= b
                     sat_cnt[u] += 1
                     touched.append(u)
                     if sat_cnt[u] >= k:
                         ok = False
                         break
-                m ^= bb
             if ok and search(left - 1, used_mask | b):
                 return True
             for u in touched:
@@ -258,50 +258,52 @@ def k_colourable(adj, verts, k, clique):
             colour[v] = -1
         return False
 
-    return search(left, used_mask)
+    return search(len(verts) - len(pre), used_mask)
 
 
 # -------------------------------------------------------------- components
 
-def components(adj, verts):
-    """Connected components of the induced subgraph."""
-    unseen = set(verts)
-    comps = []
-    while unseen:
-        seed = unseen.pop()
-        comp = [seed]
-        frontier = adj[seed]
-        seen = {seed}
-        while frontier:
-            b = frontier & -frontier
-            frontier ^= b
-            v = b.bit_length() - 1
-            if v in unseen:
-                unseen.discard(v)
-                seen.add(v)
-                comp.append(v)
-                frontier |= adj[v]
-        comps.append(comp)
-    return comps
+def _mask(verts):
+    m = 0
+    for v in verts:
+        m |= 1 << v
+    return m
 
 
-def complement_components(adj, verts):
-    """Components of the complement graph (join decomposition parts)."""
-    vm = _mask(verts)
+def components(adj, vm):
     unseen = vm
     comps = []
     while unseen:
         b = unseen & -unseen
-        seed = b.bit_length() - 1
         unseen ^= b
-        comp = [seed]
-        frontier = vm & ~adj[seed] & unseen
+        comp = [b.bit_length() - 1]
+        frontier = adj[comp[0]] & unseen
         while frontier:
             bb = frontier & -frontier
             frontier ^= bb
-            v = bb.bit_length() - 1
-            if (unseen >> v) & 1:
+            if unseen & bb:
                 unseen ^= bb
+                v = bb.bit_length() - 1
+                comp.append(v)
+                frontier |= adj[v] & unseen
+        comps.append(comp)
+    return comps
+
+
+def complement_components(adj, vm):
+    unseen = vm
+    comps = []
+    while unseen:
+        b = unseen & -unseen
+        unseen ^= b
+        comp = [b.bit_length() - 1]
+        frontier = vm & ~adj[comp[0]] & unseen
+        while frontier:
+            bb = frontier & -frontier
+            frontier ^= bb
+            if unseen & bb:
+                unseen ^= bb
+                v = bb.bit_length() - 1
                 comp.append(v)
                 frontier |= vm & ~adj[v] & unseen
         comps.append(comp)
@@ -310,46 +312,54 @@ def complement_components(adj, verts):
 
 # ------------------------------------------------------------------- solve
 
-def chromatic_number(adj, n):
-    if n == 1:
-        return 1
-    verts = list(range(n))
-    if not any(adj):
-        return 1
-    return _solve(adj, verts)
-
-
-def _solve(adj, verts):
+def _solve(adj, nbrs, verts, vm):
     if len(verts) == 1:
         return 1
-    comps = components(adj, verts)
+    comps = components(adj, vm)
     if len(comps) > 1:
-        return max(_solve(adj, c) for c in comps)
-    parts = complement_components(adj, verts)
+        return max(_solve(adj, nbrs, c, _mask(c)) for c in comps)
+    parts = complement_components(adj, vm)
     if len(parts) > 1:
-        return sum(_solve(adj, p) for p in parts)
+        return sum(_solve(adj, nbrs, p, _mask(p)) for p in parts)
 
-    vm = _mask(verts)
-    edges2 = sum((adj[v] & vm).bit_count() for v in verts)
-    clique = greedy_clique(adj, verts)
+    n = len(verts)
+    edges2 = 0
+    for v in verts:
+        edges2 += (adj[v] & vm).bit_count()
+    if edges2 == n * (n - 1):  # complete graph
+        return n
+    clique = greedy_clique(adj, verts, vm)
     lb = len(clique)
-    ub = dsatur_greedy(adj, verts)
+    ub = dsatur_greedy(adj, nbrs, verts, vm)
     if ub - lb >= 2:
-        ub = min(ub, degree_greedy(adj, verts))
-        # RLF only pays off away from sparse graphs
-        if edges2 > len(verts) * (len(verts) - 1) // 2:
-            ub = min(ub, rlf(adj, verts))
+        ub = min(ub, degree_greedy(adj, nbrs, verts, vm))
+        if edges2 * 2 > n * (n - 1) // 2:  # RLF only away from sparse
+            ub = min(ub, rlf(adj, verts, vm))
     if ub == lb:
         return ub
-    # exact clique bound on dense graphs that are close to decided
-    if ub - lb <= 3 and edges2 * 2 > len(verts) * (len(verts) - 1) // 2:
-        lb = max(lb, max_clique_size(adj, verts, lb))
+    if ub - lb <= 3 and edges2 * 4 > n * (n - 1):  # dense: exact clique
+        lb = max(lb, max_clique_size(adj, vm, lb))
         if ub == lb:
             return ub
     for k in range(ub - 1, lb - 1, -1):
-        if not k_colourable(adj, verts, k, clique):
+        if not k_colourable(adj, nbrs, verts, vm, k, clique):
             return k + 1
     return lb
+
+
+def chromatic_number(adj, n):
+    if n == 1 or not any(adj):
+        return 1
+    nbrs = []
+    for v in range(n):
+        lst = []
+        m = adj[v]
+        while m:
+            b = m & -m
+            m ^= b
+            lst.append(b.bit_length() - 1)
+        nbrs.append(lst)
+    return _solve(adj, nbrs, list(range(n)), (1 << n) - 1)
 
 
 def solve_batch(data):
