@@ -9,8 +9,7 @@ Method, per graph (n <= 32, adjacency as bit masks plus neighbour lists):
     components / join parts (answer = sum), recursively;
   * upper bound from DSATUR greedy, plus degree-order greedy and RLF
     when the gap to the lower bound is at least 2;
-  * lower bound from greedy clique expansion, upgraded to an exact
-    Tomita MCQ maximum clique on dense graphs close to the bound;
+  * lower bound from greedy clique expansion (top-2 degree starts);
   * exact k-colourability by DSATUR branch and bound with saturation
     masks, forward checking, unused-colour symmetry breaking, a
     precoloured greedy clique, and degeneracy peeling of vertices
@@ -22,6 +21,7 @@ import os
 import sys
 
 sys.setrecursionlimit(10000)
+_TOK={str(i).encode():i for i in range(1001)}
 
 
 # ---------------------------------------------------------------- bounds
@@ -114,7 +114,7 @@ def rlf(adj, verts, vm):
 
 
 def greedy_clique(adj, verts, vm):
-    starts = sorted(verts, key=lambda v: -(adj[v] & vm).bit_count())[:6]
+    starts = sorted(verts, key=lambda v: -(adj[v] & vm).bit_count())[:2]
     best = []
     for s in starts:
         clique = [s]
@@ -136,40 +136,8 @@ def greedy_clique(adj, verts, vm):
     return best
 
 
-def max_clique_size(adj, vm, lb):
-    """Exact maximum clique size (Tomita MCQ, greedy colour bound)."""
-    best = lb
 
-    def expand(cand, depth):
-        nonlocal best
-        order, bounds = [], []
-        rest, colour = cand, 0
-        while rest:
-            colour += 1
-            avail = rest
-            while avail:
-                b = avail & -avail
-                v = b.bit_length() - 1
-                order.append(v)
-                bounds.append(colour)
-                rest ^= b
-                avail &= ~adj[v] & ~b
-        for i in range(len(order) - 1, -1, -1):
-            if depth + bounds[i] <= best:
-                return
-            v = order[i]
-            new_cand = cand & adj[v]
-            if new_cand:
-                expand(new_cand, depth + 1)
-            elif depth + 1 > best:
-                best = depth + 1
-            cand ^= 1 << v
-
-    expand(vm, 0)
-    return best
-
-
-# ------------------------------------------------------------- k-colouring
+# - k-colouring
 
 def k_colourable(adj, nbrs, verts, vm, k, clique):
     """True iff the induced subgraph on verts (mask vm) is k-colourable."""
@@ -223,15 +191,17 @@ def k_colourable(adj, nbrs, verts, vm, k, clique):
                     return False
     full = (1 << k) - 1
 
+    uncoloured = [x for x in verts if colour[x] < 0]
     def search(left, used_mask):
         if left == 0:
             return True
-        v, bsc, bdeg = -1, -1, -1
-        for x in verts:
-            if colour[x] < 0:
-                sc = sat_cnt[x]
-                if sc > bsc or (sc == bsc and deg[x] > bdeg):
-                    v, bsc, bdeg = x, sc, deg[x]
+        v, bsc, bdeg, bi = -1, -1, -1, -1
+        for i, x in enumerate(uncoloured):
+            sc = sat_cnt[x]
+            if sc > bsc or (sc == bsc and deg[x] > bdeg):
+                v, bsc, bdeg, bi = x, sc, deg[x], i
+        uncoloured[bi] = uncoloured[-1]
+        uncoloured.pop()
         avail = full & ~sat[v]
         fresh = avail & ~used_mask
         if fresh:  # symmetry: only the lowest never-used colour
@@ -256,6 +226,7 @@ def k_colourable(adj, nbrs, verts, vm, k, clique):
                 sat[u] ^= b
                 sat_cnt[u] -= 1
             colour[v] = -1
+        uncoloured.append(v)
         return False
 
     return search(len(verts) - len(pre), used_mask)
@@ -337,10 +308,6 @@ def _solve(adj, nbrs, verts, vm):
             ub = min(ub, rlf(adj, verts, vm))
     if ub == lb:
         return ub
-    if ub - lb <= 3 and edges2 * 4 > n * (n - 1):  # dense: exact clique
-        lb = max(lb, max_clique_size(adj, vm, lb))
-        if ub == lb:
-            return ub
     for k in range(ub - 1, lb - 1, -1):
         if not k_colourable(adj, nbrs, verts, vm, k, clique):
             return k + 1
@@ -363,7 +330,7 @@ def chromatic_number(adj, n):
 
 
 def solve_batch(data):
-    nums = list(map(int, data.split()))
+    nums = list(map(_TOK.__getitem__, data.split()))
     if not nums:
         return b""
     t = nums[0]
