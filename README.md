@@ -11,6 +11,8 @@ colouring and the lower bound from greedy clique expansion; the gap is
 closed by a DSATUR branch-and-bound k-colourability test with bitplane
 saturation masks, singleton propagation, forward checking, unused-colour
 symmetry breaking, a precoloured clique, and degeneracy peeling.
+Identical graphs in a batch are solved once; input is parsed line-wise
+with a token-stream fallback.
 
 ## Run
 
