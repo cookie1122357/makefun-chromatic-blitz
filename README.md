@@ -6,11 +6,11 @@
 
 Exact chromatic numbers for a batch of small graphs (n ≤ 32), in pure
 Python 3 standard library. Each graph is split into connected components
-(max) and join parts (sum); bounds come from DSATUR / degree-order / RLF
-greedy colourings above and greedy-plus-exact (Tomita MCQ) cliques below;
-the gap is closed by a DSATUR branch-and-bound k-colourability test with
-saturation masks, forward checking, unused-colour symmetry breaking, a
-precoloured clique, and degeneracy peeling.
+(max) and join parts (sum); the upper bound comes from RLF greedy
+colouring and the lower bound from greedy clique expansion; the gap is
+closed by a DSATUR branch-and-bound k-colourability test with bitplane
+saturation masks, singleton propagation, forward checking, unused-colour
+symmetry breaking, a precoloured clique, and degeneracy peeling.
 
 ## Run
 
