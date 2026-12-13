@@ -7,14 +7,17 @@ Reads the batch from /input/<id>.in and writes answers to /output/<id>.out
 Method, per graph (n <= 32, adjacency as bit masks plus neighbour lists):
   * split into connected components (answer = max) and complement
     components / join parts (answer = sum), recursively;
-  * upper bound from DSATUR greedy, plus degree-order greedy and RLF
-    when the gap to the lower bound is at least 2;
+  * upper bound from RLF greedy first (cheapest per leaf and within
+    LB+1 on most leaves), plus DSATUR greedy only when the gap to the
+    lower bound is at least 2;
   * lower bound from greedy clique expansion (top-2 degree starts);
   * exact k-colourability by DSATUR branch and bound with saturation
-    masks, forward checking, unused-colour symmetry breaking, a
-    precoloured greedy clique, and degeneracy peeling of vertices
-    whose degree is below k.  k runs from UB-1 down to LB; the first
-    unsatisfiable k proves the chromatic number is k+1.
+    masks, singleton propagation (vertices saturated in k-1 colours
+    are forced and assigned by queue, not by branching), forward
+    checking, unused-colour symmetry breaking, a precoloured greedy
+    clique, and degeneracy peeling of vertices whose degree is below
+    k.  k runs from UB-1 down to LB; the first unsatisfiable k proves
+    the chromatic number is k+1.
 """
 
 import os
@@ -54,26 +57,6 @@ def dsatur_greedy(adj, nbrs, verts, vm):
             if (vm >> u) & 1 and not sat[u] & bit:
                 sat[u] |= bit
                 sat_cnt[u] += 1
-    return used
-
-
-def degree_greedy(adj, nbrs, verts, vm):
-    order = sorted(verts, key=lambda v: -(adj[v] & vm).bit_count())
-    colour = [-1] * len(adj)
-    used = 0
-    for v in order:
-        seen = 0
-        for u in nbrs[v]:
-            if (vm >> u) & 1:
-                c = colour[u]
-                if c >= 0:
-                    seen |= 1 << c
-        c = 0
-        while (seen >> c) & 1:
-            c += 1
-        colour[v] = c
-        if c >= used:
-            used = c + 1
     return used
 
 
@@ -192,44 +175,94 @@ def k_colourable(adj, nbrs, verts, vm, k, clique):
     full = (1 << k) - 1
 
     uncoloured = [x for x in verts if colour[x] < 0]
-    def search(left, used_mask):
-        if left == 0:
-            return True
-        v, bsc, bdeg, bi = -1, -1, -1, -1
-        for i, x in enumerate(uncoloured):
-            sc = sat_cnt[x]
-            if sc > bsc or (sc == bsc and deg[x] > bdeg):
-                v, bsc, bdeg, bi = x, sc, deg[x], i
-        uncoloured[bi] = uncoloured[-1]
-        uncoloured.pop()
-        avail = full & ~sat[v]
-        fresh = avail & ~used_mask
-        if fresh:  # symmetry: only the lowest never-used colour
-            avail &= ~fresh | (fresh & -fresh)
-        while avail:
-            b = avail & -avail
-            avail ^= b
+    pos = [-1] * len(adj)
+    for i, x in enumerate(uncoloured):
+        pos[x] = i
+
+    def search(left, used_mask, fq):
+        # singleton propagation: vertices with sat_cnt == k-1 are forced
+        prop_assigned = []
+        prop_touched = []
+        qi = 0
+        conflict = False
+        while qi < len(fq) and not conflict:
+            v = fq[qi]
+            qi += 1
+            if colour[v] >= 0 or sat_cnt[v] != k - 1:
+                continue
+            b = full & ~sat[v]
             colour[v] = b.bit_length() - 1
-            touched = []
-            ok = True
+            used_mask |= b
+            i = pos[v]
+            last = uncoloured[-1]
+            uncoloured[i] = last
+            pos[last] = i
+            uncoloured.pop()
+            pos[v] = -1
+            prop_assigned.append(v)
+            left -= 1
             for u in nbrs[v]:
                 if (vm >> u) & 1 and colour[u] < 0 and not sat[u] & b:
                     sat[u] |= b
                     sat_cnt[u] += 1
-                    touched.append(u)
+                    prop_touched.append((u, b))
                     if sat_cnt[u] >= k:
-                        ok = False
+                        conflict = True
                         break
-            if ok and search(left - 1, used_mask | b):
-                return True
-            for u in touched:
-                sat[u] ^= b
-                sat_cnt[u] -= 1
-            colour[v] = -1
-        uncoloured.append(v)
+                    if sat_cnt[u] == k - 1:
+                        fq.append(u)
+        if not conflict and left == 0:
+            return True
+        if not conflict:
+            v, bsc, bdeg, bi = -1, -1, -1, -1
+            for i, x in enumerate(uncoloured):
+                sc = sat_cnt[x]
+                if sc > bsc or (sc == bsc and deg[x] > bdeg):
+                    v, bsc, bdeg, bi = x, sc, deg[x], i
+            uncoloured[bi] = uncoloured[-1]
+            pos[uncoloured[bi]] = bi
+            uncoloured.pop()
+            pos[v] = -1
+            avail = full & ~sat[v]
+            fresh = avail & ~used_mask
+            if fresh:  # symmetry: only the lowest never-used colour
+                avail &= ~fresh | (fresh & -fresh)
+            while avail:
+                b = avail & -avail
+                avail ^= b
+                colour[v] = b.bit_length() - 1
+                touched = []
+                child_fq = []
+                ok = True
+                for u in nbrs[v]:
+                    if (vm >> u) & 1 and colour[u] < 0 and not sat[u] & b:
+                        sat[u] |= b
+                        sat_cnt[u] += 1
+                        touched.append(u)
+                        if sat_cnt[u] >= k:
+                            ok = False
+                            break
+                        if sat_cnt[u] == k - 1:
+                            child_fq.append(u)
+                if ok and search(left - 1, used_mask | b, child_fq):
+                    return True
+                for u in touched:
+                    sat[u] ^= b
+                    sat_cnt[u] -= 1
+                colour[v] = -1
+            pos[v] = len(uncoloured)
+            uncoloured.append(v)
+        for u, b in prop_touched:
+            sat[u] ^= b
+            sat_cnt[u] -= 1
+        for x in prop_assigned:
+            colour[x] = -1
+            pos[x] = len(uncoloured)
+            uncoloured.append(x)
         return False
 
-    return search(len(verts) - len(pre), used_mask)
+    init_fq = [x for x in uncoloured if sat_cnt[x] == k - 1]
+    return search(len(verts) - len(pre), used_mask, init_fq)
 
 
 # -------------------------------------------------------------- components
@@ -301,11 +334,9 @@ def _solve(adj, nbrs, verts, vm):
         return n
     clique = greedy_clique(adj, verts, vm)
     lb = len(clique)
-    ub = dsatur_greedy(adj, nbrs, verts, vm)
+    ub = rlf(adj, verts, vm)
     if ub - lb >= 2:
-        ub = min(ub, degree_greedy(adj, nbrs, verts, vm))
-        if edges2 * 2 > n * (n - 1) // 2:  # RLF only away from sparse
-            ub = min(ub, rlf(adj, verts, vm))
+        ub = min(ub, dsatur_greedy(adj, nbrs, verts, vm))
     if ub == lb:
         return ub
     for k in range(ub - 1, lb - 1, -1):
