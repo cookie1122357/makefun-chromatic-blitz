@@ -5,31 +5,34 @@ Reads the batch from /input/<id>.in and writes answers to /output/<id>.out
 (locally: `python3 main.py in out`, or stdin -> stdout when /input is absent).
 
 Method, per graph (n <= 32, adjacency as bit masks):
+  * identical graphs in a batch are solved once (exact adjacency cache);
   * split into connected components (answer = max) and complement
-    components / join parts (answer = sum), recursively; children of a
-    split inherit what is already known (a component is connected, a
-    join part is complement-connected) so no decomposition is repeated;
-  * per leaf, vertex degrees are computed once (the scan also yields the
-    top-2 degree starts for the clique bound and the first RLF seed);
-  * upper bound from RLF greedy (forbidden-count selection; a DSATUR
-    greedy second bound was measured to cost more than the sat calls it
-    saves, so it is not run);
-  * lower bound from greedy clique expansion (top-2 degree starts);
+    components / join parts (answer = sum), recursively; a degree proof
+    (min degree > (n-2)/2, resp. max degree < n/2) skips the component
+    scan when the graph is provably (complement-)connected, and children
+    of a split inherit what is already known;
+  * per leaf, vertex degrees are computed once and shared by the clique
+    lower bound, the RLF upper bound and the exact search;
+  * lower bound from greedy clique expansion (top-2 degree starts),
+    upper bound from RLF greedy (forbidden-count selection, first colour
+    class seeded by the highest-degree vertex);
   * exact k-colourability by DSATUR branch and bound with bitplane
-    saturation (plane[c] = mask of uncoloured vertices adjacent to
-    colour c, so assigning a colour only iterates newly saturated
-    neighbours; no restricted neighbour lists are built), singleton
-    propagation, forward checking, unused-colour symmetry breaking, a
-    precoloured greedy clique, and degeneracy peeling of vertices whose
-    degree is below k.  k runs from UB-1 down to LB; the first
-    unsatisfiable k proves the chromatic number is k+1.
+    saturation masks (only newly saturated neighbours are touched),
+    singleton propagation, forward checking, unused-colour symmetry
+    breaking, a precoloured greedy clique, and degeneracy peeling of
+    vertices whose degree is below k.  k runs from UB-1 down to LB; the
+    first unsatisfiable k proves the chromatic number is k+1.
+  * input is parsed line-wise with a precomputed edge-line table, with a
+    token-stream fallback for any other whitespace layout.
 """
 
+import gc
 import os
 import sys
 
 sys.setrecursionlimit(10000)
-_TOK = {str(i).encode(): i for i in range(1001)}
+_S = [str(i).encode() for i in range(32)]
+_EDGE = {_S[u] + b" " + _S[v]: (u, 1 << v, v, 1 << u) for u in range(32) for v in range(32)}
 _BIT = [1 << i for i in range(64)]
 
 
@@ -175,15 +178,15 @@ def k_colourable(adj, verts, vm, k, clique, deg0):
     for i, x in enumerate(uncoloured):
         pos[x] = i
 
-    def search(left, used_mask, uncol_mask, fq):
+    def search(left, used_mask, uncol_mask, fq, colour=colour, sat=sat, sat_cnt=sat_cnt, plane=plane, uncoloured=uncoloured, pos=pos, adj=adj, deg=deg, full=full, k=k):
         prop_assigned = []   # vertices coloured by propagation
-        prop_newly = []      # (colour, newly mask) to undo
-        qi = 0
+        prop_newly = []      # (colour, processed newly mask) to undo
         conflict = False
-        while qi < len(fq) and not conflict:
-            v = fq[qi]
-            qi += 1
-            if colour[v] >= 0 or sat_cnt[v] != k - 1:
+        km1 = k - 1
+        for v in fq:
+            if conflict:
+                break
+            if colour[v] >= 0 or sat_cnt[v] != km1:
                 continue
             b = full & ~sat[v]
             c = b.bit_length() - 1
@@ -201,19 +204,20 @@ def k_colourable(adj, verts, vm, k, clique, deg0):
             newly = adj[v] & uncol_mask & ~plane[c]
             if newly:
                 plane[c] |= newly
-                prop_newly.append((c, newly))
                 m = newly
                 while m:
                     bb = m & -m
                     m ^= bb
                     u = bb.bit_length() - 1
                     sat[u] |= b
-                    sat_cnt[u] += 1
-                    if sat_cnt[u] >= k:
+                    sc = sat_cnt[u] + 1
+                    sat_cnt[u] = sc
+                    if sc >= k:
                         conflict = True
                         break
-                    if sat_cnt[u] == k - 1:
+                    if sc == km1:
                         fq.append(u)
+                prop_newly.append((c, newly, newly ^ m))
         if not conflict and left == 0:
             return True
         if not conflict:
@@ -248,38 +252,37 @@ def k_colourable(adj, verts, vm, k, clique, deg0):
                     m ^= bb
                     u = bb.bit_length() - 1
                     sat[u] |= b
-                    sat_cnt[u] += 1
-                    if sat_cnt[u] >= k:
+                    sc = sat_cnt[u] + 1
+                    sat_cnt[u] = sc
+                    if sc >= k:
                         ok = False
                         break
-                    if sat_cnt[u] == k - 1:
+                    if sc == km1:
                         child_fq.append(u)
                 if ok and search(left - 1, used_mask | b, uncol_mask, child_fq):
                     return True
                 plane[c] ^= newly
-                m = newly
+                m = newly ^ m
                 while m:
                     bb = m & -m
                     m ^= bb
                     u = bb.bit_length() - 1
-                    if sat[u] & b:
-                        sat[u] ^= b
-                        sat_cnt[u] -= 1
+                    sat[u] ^= b
+                    sat_cnt[u] -= 1
                 colour[v] = -1
             uncol_mask |= 1 << v
             pos[v] = len(uncoloured)
             uncoloured.append(v)
-        for c, newly in prop_newly:
+        for c, newly, done in prop_newly:
             plane[c] ^= newly
             b = 1 << c
-            m = newly
+            m = done
             while m:
                 bb = m & -m
                 m ^= bb
                 u = bb.bit_length() - 1
-                if sat[u] & b:
-                    sat[u] ^= b
-                    sat_cnt[u] -= 1
+                sat[u] ^= b
+                sat_cnt[u] -= 1
         for x in prop_assigned:
             colour[x] = -1
             pos[x] = len(uncoloured)
@@ -341,34 +344,36 @@ def complement_components(adj, vm):
 # ------------------------------------------------------------------- solve
 
 def _solve(adj, verts, vm, known_conn=False, known_joinfree=False):
-    if len(verts) == 1:
-        return 1
-    if not known_conn:
-        comps = components(adj, vm)
-        if len(comps) > 1:
-            return max(_solve(adj, c, _mask(c), known_conn=True) for c in comps)
-    if not known_joinfree:
-        parts = complement_components(adj, vm)
-        if len(parts) > 1:
-            return sum(_solve(adj, p, _mask(p), known_joinfree=True) for p in parts)
-
     n = len(verts)
+    if n == 1:
+        return 1
     deg = [0] * len(adj)
     edges2 = 0
     b1 = b2 = -1
     d1 = d2 = -1
+    dmin = n
     for v in verts:
         d = (adj[v] & vm).bit_count()
         deg[v] = d
         edges2 += d
+        if d < dmin:
+            dmin = d
         if d > d1:
             b2, d2 = b1, d1
             b1, d1 = v, d
         elif d > d2:
             b2, d2 = v, d
-    starts = [b1, b2] if b2 >= 0 else [b1]
-    if edges2 == n * (n - 1):  # complete graph
+    if edges2 == n * (n - 1):
         return n
+    if not known_conn and dmin * 2 <= n - 2:
+        comps = components(adj, vm)
+        if len(comps) > 1:
+            return max(_solve(adj, c, _mask(c), known_conn=True) for c in comps)
+    if not known_joinfree and d1 * 2 >= n:
+        parts = complement_components(adj, vm)
+        if len(parts) > 1:
+            return sum(_solve(adj, p, _mask(p), known_joinfree=True) for p in parts)
+    starts = [b1, b2] if b2 >= 0 else [b1]
     clique = greedy_clique(adj, vm, starts)
     lb = len(clique)
     ub = rlf(adj, verts, vm, starts[0])
@@ -386,13 +391,35 @@ def chromatic_number(adj, n):
     return _solve(adj, list(range(n)), (1 << n) - 1)
 
 
-def solve_batch(data):
-    nums = list(map(_TOK.__getitem__, data.split()))
+def _parse_line(data):
+    lines = data.splitlines()
+    it = iter(lines)
+    t = int(next(it))
+    graphs = []
+    edge = _EDGE
+    for _ in range(t):
+        a, b = next(it).split()
+        n, m = int(a), int(b)
+        adj = [0] * n
+        for _ in range(m):
+            u, bv, v, bu = edge[next(it)]
+            adj[u] |= bv
+            adj[v] |= bu
+        graphs.append((adj, n))
+    for extra in it:
+        if extra.strip():
+            raise ValueError("trailing data")
+    return graphs
+
+
+def _parse_token(data):
+    tok = {str(i).encode(): i for i in range(1001)}
+    nums = list(map(tok.__getitem__, data.split()))
     if not nums:
-        return b""
+        return []
     t = nums[0]
     pos = 1
-    out = []
+    graphs = []
     for _ in range(t):
         n, m = nums[pos], nums[pos + 1]
         pos += 2
@@ -402,11 +429,31 @@ def solve_batch(data):
         for u, v in zip(seg[0::2], seg[1::2]):
             adj[u] |= _BIT[v]
             adj[v] |= _BIT[u]
-        out.append(str(chromatic_number(adj, n)))
+        graphs.append((adj, n))
+    return graphs
+
+
+def solve_batch(data):
+    if not data.split():
+        return b""
+    try:
+        graphs = _parse_line(data)
+    except Exception:
+        graphs = _parse_token(data)
+    cache = {}
+    out = []
+    for adj, n in graphs:
+        key = (n, tuple(adj))
+        r = cache.get(key)
+        if r is None:
+            r = str(chromatic_number(adj, n))
+            cache[key] = r
+        out.append(r)
     return ("\n".join(out) + "\n").encode()
 
 
 def main():
+    gc.disable()
     if len(sys.argv) >= 3:
         with open(sys.argv[1], "rb") as f:
             data = f.read()
